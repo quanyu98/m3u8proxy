@@ -764,8 +764,7 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 			// 标准 HTTP 代理逻辑
 			tsURL := resolveURL(baseURL, trimmedLine)
 			tsURLs = append(tsURLs, tsURL)
-			encodedURL := base64.URLEncoding.EncodeToString([]byte(tsURL))
-			newTSPath = fmt.Sprintf("/_ts/%s", encodedURL)
+			newTSPath = s.storeURLMapping(tsURL)
 		}
 
 		rewrittenM3u8.WriteString(newTSPath + "\n")
@@ -780,6 +779,27 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Write(rewrittenM3u8.Bytes())
+}
+
+// storeURLMapping 存储 URL 映射并返回代理路径
+func (s *Server) storeURLMapping(targetURL string) string {
+	hash := getCacheKey(targetURL)
+
+	// 如果已存在，更新访问时间并直接返回
+	if val, ok := s.Cache.Load(hash); ok {
+		item := val.(*CacheItem)
+		item.AccessAt = time.Now()
+		return fmt.Sprintf("/_ts/%s", hash)
+	}
+
+	// 存入新的映射
+	s.Cache.Store(hash, &CacheItem{
+		FinalURL:  targetURL,
+		CreatedAt: time.Now(),
+		AccessAt:  time.Now(),
+		Data:      nil, // 尚未下载
+	})
+	return fmt.Sprintf("/_ts/%s", hash)
 }
 
 // handleLocalTS 处理 FFmpeg 生成的本地切片
@@ -879,13 +899,24 @@ func (s *Server) handleLocalFile(w http.ResponseWriter, r *http.Request) {
 
 // handleTS 处理远程 HTTP 切片
 func (s *Server) handleTS(w http.ResponseWriter, r *http.Request) {
-	encodedURL := strings.TrimPrefix(r.URL.Path, "/_ts/")
-	decodedBytes, err := base64.URLEncoding.DecodeString(encodedURL)
-	if err != nil {
-		http.Error(w, "Invalid URL encoding", http.StatusBadRequest)
-		return
+	id := strings.TrimPrefix(r.URL.Path, "/_ts/")
+	var tsURL string
+
+	// 1. 尝试从 Cache 中查找 (Hash 模式)
+	if val, ok := s.Cache.Load(id); ok {
+		item := val.(*CacheItem)
+		tsURL = item.FinalURL
+		item.AccessAt = time.Now()
+	} else {
+		// 2. 尝试 Base64 解码 (兼容旧模式)
+		decodedBytes, err := base64.URLEncoding.DecodeString(id)
+		if err == nil {
+			tsURL = string(decodedBytes)
+		} else {
+			http.Error(w, "Invalid segment ID", http.StatusNotFound)
+			return
+		}
 	}
-	tsURL := string(decodedBytes)
 
 	data, finalURL, fromCache, err := s.getSegment(tsURL)
 	if err != nil {
@@ -928,9 +959,8 @@ func (s *Server) handleTS(w http.ResponseWriter, r *http.Request) {
 			// 解析绝对路径
 			absoluteURL := resolveURL(baseURL, trimmedLine)
 
-			// 再次进行 Base64 编码并包装成 /_ts/ 格式
-			newEncodedURL := base64.URLEncoding.EncodeToString([]byte(absoluteURL))
-			newPath := fmt.Sprintf("/_ts/%s", newEncodedURL)
+			// 使用 Hash 映射模式
+			newPath := s.storeURLMapping(absoluteURL)
 
 			rewrittenM3u8.WriteString(newPath + "\n")
 		}
@@ -971,14 +1001,18 @@ func (s *Server) getSegment(urlStr string) ([]byte, string, bool, error) {
 	if val, ok := s.Cache.Load(cacheKey); ok {
 		item := val.(*CacheItem)
 		item.AccessAt = time.Now()
-		return item.Data, item.FinalURL, true, nil
+		if item.Data != nil {
+			return item.Data, item.FinalURL, true, nil
+		}
 	}
 	res, err := s.Flight.Do(cacheKey, func() (interface{}, error) {
 		if val, ok := s.Cache.Load(cacheKey); ok {
 			item := val.(*CacheItem)
 			item.AccessAt = time.Now()
-			// SingleFlight 的返回值是个 interface{}，我们定义个 struct 包装一下或者直接返回 item
-			return item, nil
+			if item.Data != nil {
+				// SingleFlight 的返回值是个 interface{}，我们定义个 struct 包装一下或者直接返回 item
+				return item, nil
+			}
 		}
 		data, finalURL, err := s.downloadAndCache(urlStr, cacheKey)
 		if err != nil {
@@ -1030,8 +1064,10 @@ func (s *Server) preloadTS(urls []string, bufferSeconds int) {
 	sem := make(chan struct{}, 5)
 	for _, u := range targetURLs {
 		cacheKey := getCacheKey(u)
-		if _, ok := s.Cache.Load(cacheKey); ok {
-			continue
+		if val, ok := s.Cache.Load(cacheKey); ok {
+			if val.(*CacheItem).Data != nil {
+				continue
+			}
 		}
 		wg.Add(1)
 		sem <- struct{}{}
