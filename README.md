@@ -87,6 +87,30 @@ docker run -d \
     ./m3u8proxy
     ```
 
+## 🐳 Docker 镜像构建
+
+如果你希望自己构建 Docker 镜像，可以使用以下命令：
+
+### 1. 标准构建
+```bash
+docker build -t m3u8proxy .
+```
+
+### 2. 多架构构建 (Buildx)
+项目根目录提供了 `build_push.sh` 脚本供参考，支持 `linux/amd64`, `linux/arm64`, `linux/arm/v7` 等多架构构建。
+
+手动构建示例：
+```bash
+# 创建 builder (如果尚未创建)
+docker buildx create --use --name mybuilder
+
+# 构建并加载到本地 (仅限单架构)
+docker buildx build --platform linux/amd64 -t m3u8proxy --load .
+
+# 或构建并推送到仓库
+docker buildx build --platform linux/amd64,linux/arm64 -t your-registry/m3u8proxy --push .
+```
+
 ## 🖥️ 使用指南
 
 ### 访问管理后台
