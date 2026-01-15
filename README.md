@@ -29,7 +29,6 @@ docker run -d \
   -v $(pwd)/cfg/:/cfg/ \
   -e AUTH_USER=admin \
   -e AUTH_PASS=your_password \
-  --tmpfs /dev/shm/m3u8proxy:rw,size=512m \
   -e TEMP_DIR=/dev/shm/m3u8proxy \
   --restart always \
   registry.cn-hangzhou.aliyuncs.com/johnroot/m3u8proxy:latest
