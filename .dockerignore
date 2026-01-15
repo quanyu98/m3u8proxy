@@ -1,0 +1,9 @@
+.git
+.vscode
+bin
+*.exe
+*.log
+tmp
+*.m3u8
+*.ts
+routes.json
