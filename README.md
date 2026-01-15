@@ -26,13 +26,13 @@
 docker run -d \
   --name m3u8proxy \
   -p 8080:8080 \
-  -v $(pwd)/routes.json:/cfg/routes.json \
+  -v $(pwd)/cfg/:/cfg/ \
   -e AUTH_USER=admin \
   -e AUTH_PASS=your_password \
   --tmpfs /dev/shm/m3u8proxy:rw,size=512m \
   -e TEMP_DIR=/dev/shm/m3u8proxy \
   --restart always \
-  m3u8proxy:latest
+  registry.cn-hangzhou.aliyuncs.com/johnroot/m3u8proxy:latest
 ```
 
 *注意：如果需要使用采集设备（如 `/dev/video0`），请添加 `--device /dev/video0:/dev/video0` 参数。*
