@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -632,13 +633,92 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 	}
 	defer body.Close()
 
-	// 解析并重写
+	// 1. 读取所有行到内存
+	var lines []string
 	scanner := bufio.NewScanner(body)
+	for scanner.Scan() {
+		lines = append(lines, scanner.Text())
+	}
+
+	// 2. 识别切片和头部
+	// 我们需要保留 Headers，并只保留最后 3 个切片
+	var urlIndices []int
+	headerEndIdx := -1
+
+	for i, line := range lines {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+
+		// 假设第一个 #EXTINF 标志着 Headers 的结束（Segment 的开始）
+		if strings.HasPrefix(trim, "#EXTINF") {
+			if headerEndIdx == -1 {
+				headerEndIdx = i
+			}
+		} else if !strings.HasPrefix(trim, "#") {
+			// URL 行
+			urlIndices = append(urlIndices, i)
+			// 如果之前没有遇到 EXTINF，那么第一个 URL 也标志着 Header 结束
+			if headerEndIdx == -1 {
+				headerEndIdx = i
+			}
+		}
+	}
+
+	// 3. 如果切片数量 > 3，执行截断
+	// 注意：仅当检测到是直播流时才建议截断，但用户要求“每次请求”，且通常代理用于直播。
+	// 为防止误伤点播（VOD），我们可以检查是否有 #EXT-X-ENDLIST。
+	// 如果有 ENDLIST，说明是 VOD，通常不应截断（否则只能看到结尾）。
+	// 但如果用户确实想看 VOD 的结尾呢？
+	// 鉴于用户指令是“每次请求从最新的3个切片开始”，这通常是直播场景的术语。
+	// 这里我们不做 VOD 检查，严格执行用户指令。
+
+	if len(urlIndices) > 3 {
+		dropCount := len(urlIndices) - 3
+		// 我们要丢弃前 dropCount 个切片
+		// 第 dropCount 个切片的 URL 索引是 urlIndices[dropCount-1]
+		// 保留的内容从该 URL 的下一行开始
+		lastDroppedURLIdx := urlIndices[dropCount-1]
+
+		var newLines []string
+		seqFound := false
+		newSeqVal := dropCount // 默认偏移量
+
+		// 3.1 复制并修补 Headers
+		// headerEndIdx 是第一个属于 Segment 的行的索引，之前的都是 Header
+		for i := 0; i < headerEndIdx; i++ {
+			line := lines[i]
+			if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") {
+				seqFound = true
+				valStr := strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:")
+				val, _ := strconv.Atoi(strings.TrimSpace(valStr))
+				newSeqVal = val + dropCount
+				newLines = append(newLines, fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d", newSeqVal))
+			} else {
+				newLines = append(newLines, line)
+			}
+		}
+
+		if !seqFound {
+			// 如果没有 Sequence，通常默认为 0。我们需要添加它。
+			// 插在 Header 的最后
+			newLines = append(newLines, fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d", newSeqVal))
+		}
+
+		// 3.2 追加剩余的切片
+		if lastDroppedURLIdx+1 < len(lines) {
+			newLines = append(newLines, lines[lastDroppedURLIdx+1:]...)
+		}
+
+		lines = newLines
+	}
+
+	// 4. 解析并重写 (使用处理过的 lines)
 	var rewrittenM3u8 bytes.Buffer
 	var tsURLs []string
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	for _, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
 
 		if strings.HasPrefix(trimmedLine, "#") {
@@ -671,26 +751,6 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 				newTSPath = fmt.Sprintf("/_ts/%s", encodedURL)
 			} else {
 				// 相对路径 (或绝对路径)
-				// 映射到 /_local_file/{routeID}/{path}
-				// 这里的 path 应该是相对于 BaseDir 的路径
-				// 如果 m3u8 里的 path 是绝对路径，filepath.Join(BaseDir, path) 可能会有问题？
-				// 如果是绝对路径，filepath.Join 会忽略 BaseDir。
-				// 但我们希望通过 handleLocalFile 服务它。
-				// 如果 m3u8 里是绝对路径，我们是否应该允许？
-				// 假设 m3u8 是 portable 的，通常是相对路径。
-
-				// 简单处理：直接把 line 拼接到 URL 后面
-				// 注意 URL 编码
-				// line 可能是 "segment0.ts" 或 "sub/segment0.ts"
-				// 我们需要对其进行 URL Path 编码吗？
-				// 浏览器请求时会自动编码，但我们在 m3u8 里写的是路径。
-				// m3u8 里的 URI 应该是编码过的吗？通常是。
-				// 但如果是本地文件路径，可能包含空格等。
-
-				// 最好将 line 进行 URL 编码
-				// 但 url.PathEscape 会转义 /，导致多级目录变成单级
-				// 我们希望保留 / 结构
-
 				// 简单的 split/escape/join
 				parts := strings.Split(trimmedLine, "/")
 				for i, p := range parts {
