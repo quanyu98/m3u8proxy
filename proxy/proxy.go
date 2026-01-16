@@ -564,6 +564,38 @@ func Start() error {
 
 	addr := fmt.Sprintf(":%d", defaultServer.Port)
 	log.Printf("M3U8 Proxy started on %s", addr)
+
+	// HTTPS 支持：检查 /cfg/cert 下是否存在证书
+	// 搜索 *.pem, *.crt 和 *.key 文件
+	certDir := "/cfg/cert"
+	var certFile, keyFile string
+
+	// 遍历目录查找证书文件 (.pem, .crt) 和私钥文件 (.key)
+	entries, err := os.ReadDir(certDir)
+	if err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			lowerName := strings.ToLower(name)
+			// 找到第一个 .pem 或 .crt 文件
+			if certFile == "" && (strings.HasSuffix(lowerName, ".pem") || strings.HasSuffix(lowerName, ".crt")) {
+				certFile = filepath.Join(certDir, name)
+			}
+			// 找到第一个 .key 文件
+			if keyFile == "" && strings.HasSuffix(lowerName, ".key") {
+				keyFile = filepath.Join(certDir, name)
+			}
+		}
+	}
+
+	if certFile != "" && keyFile != "" {
+		log.Printf("HTTPS certificates found: cert=%s, key=%s. Starting server with HTTPS...", certFile, keyFile)
+		return http.ListenAndServeTLS(addr, certFile, keyFile, mux)
+	}
+
+	log.Printf("No valid HTTPS certificate pair (*.pem/*.crt, *.key) found at %s. Starting server with HTTP...", certDir)
 	return http.ListenAndServe(addr, mux)
 }
 

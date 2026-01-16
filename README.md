@@ -34,6 +34,25 @@ docker run -d \
   registry.cn-hangzhou.aliyuncs.com/johnroot/m3u8proxy:latest
 ```
 
+### 开启 HTTPS 支持
+
+只需将证书文件 (后缀为 `.pem` 或 `.crt` 的证书和 `.key` 的私钥) 挂载到容器的 `/cfg/cert` 目录即可。程序会自动扫描并加载该目录下的第一个匹配文件。
+
+```bash
+docker run -d \
+  --name m3u8proxy \
+  -p 8443:8080 \
+  -v $(pwd)/cfg/:/cfg/ \
+  -v $(pwd)/cert/:/cfg/cert/ \
+  -e AUTH_USER=admin \
+  -e AUTH_PASS=your_password \
+  -e TEMP_DIR=/dev/shm/m3u8proxy \
+  --restart always \
+  m3u8proxy:latest
+```
+
+*注意：开启 HTTPS 后，容器内部端口仍然是 8080 (但协议变为 HTTPS)，你可以通过 Docker 端口映射将其映射到外部的 443 或其他端口。*
+
 *注意：如果需要使用采集设备（如 `/dev/video0`），请添加 `--device /dev/video0:/dev/video0` 参数。*
 
 ### 2. 命令行参数启动 (覆盖环境变量)

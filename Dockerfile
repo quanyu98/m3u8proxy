@@ -41,6 +41,11 @@ ENV FFMPEG_VCODEC=auto
 ENV FFMPEG_PRESET=ultrafast
 ENV FFMPEG_ACODEC=auto
 
+# HTTPS certificates directory
+# Mount volume to /cfg/cert to enable HTTPS
+# Expects cert.pem and key.pem inside
+RUN mkdir -p /cfg/cert
+
 # Expose the port
 EXPOSE 8080
 EXPOSE 6060
