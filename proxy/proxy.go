@@ -416,10 +416,16 @@ func startFFmpeg(r *Route) {
 
 	// 显式丢弃标准输出和标准错误输出
 	// 这在 Linux/Docker 环境下极其重要，否则 pipe 缓冲写满或 I/O 切换会导致高 CPU
+	// 但为了排查错误，我们捕获 stderr 的最后一部分
 	if nullFile, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0666); err == nil {
 		defer nullFile.Close()
 		cmd.Stdout = nullFile
-		cmd.Stderr = nullFile
+	}
+
+	// 使用 Pipe 捕获 stderr，并用另外的 goroutine 读取，避免阻塞
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		log.Printf("Failed to create stderr pipe: %v", err)
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -430,10 +436,28 @@ func startFFmpeg(r *Route) {
 	}
 
 	log.Printf("FFmpeg started with PID %d", cmd.Process.Pid)
+
+	// 异步读取 stderr，保留最后 20 行日志用于错误分析
+	var stderrBuf []string
+	var stderrMu sync.Mutex
+	if stderrPipe != nil {
+		go func() {
+			scanner := bufio.NewScanner(stderrPipe)
+			for scanner.Scan() {
+				stderrMu.Lock()
+				stderrBuf = append(stderrBuf, scanner.Text())
+				if len(stderrBuf) > 20 {
+					stderrBuf = stderrBuf[1:]
+				}
+				stderrMu.Unlock()
+			}
+		}()
+	}
+
 	r.mu.Unlock()
 
 	// 等待结束
-	err := cmd.Wait()
+	err = cmd.Wait()
 
 	r.mu.Lock()
 	// 只有当当前的 Cmd 是我们启动的那个 Cmd 时才置空
@@ -444,6 +468,13 @@ func startFFmpeg(r *Route) {
 
 	if err != nil {
 		log.Printf("FFmpeg exited with error: %v", err)
+		stderrMu.Lock()
+		if len(stderrBuf) > 0 {
+			log.Printf("Last FFmpeg stderr output:\n%s", strings.Join(stderrBuf, "\n"))
+		} else {
+			log.Printf("No stderr output captured.")
+		}
+		stderrMu.Unlock()
 	} else {
 		log.Printf("FFmpeg exited normally")
 	}

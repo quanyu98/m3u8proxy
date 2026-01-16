@@ -18,11 +18,17 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o m3u8proxy .
 
 # Final stage
-# Using jrottenberg/ffmpeg:4.4-alpine as requested
-FROM hub.122351.xyz/jrottenberg/ffmpeg:8.0-alpine
+# Switch to standard Alpine and install ffmpeg from repo for better format support (DASH/MPD)
+FROM hub.122351.xyz/alpine:latest
 
-# Reset entrypoint because the base image sets it to run ffmpeg
-ENTRYPOINT []
+# Use Aliyun mirror for faster installation in China
+RUN sed -i 's/dl-cdn.alpinelinux.org/mirrors.aliyun.com/g' /etc/apk/repositories
+
+# Install dependencies
+# ffmpeg: media processing
+# ca-certificates: for HTTPS
+# tzdata: for timezone
+RUN apk add --no-cache ffmpeg ca-certificates tzdata
 
 WORKDIR /app
 
