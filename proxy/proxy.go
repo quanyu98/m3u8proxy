@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -24,9 +26,13 @@ import (
 
 // Route 定义一个代理路由
 type Route struct {
+	Group         string
+	Name          string
 	Path          string
 	SourceURL     string
 	BufferSeconds int
+	Order         int  // 排序顺序
+	KeepAlive     bool // 是否持续拉流
 
 	// FFmpeg 相关
 	UseFFmpeg    bool
@@ -40,6 +46,36 @@ type Route struct {
 	// 按需转码控制
 	mu             sync.Mutex // 保护 FFmpegCmd 和 LastActiveTime
 	LastActiveTime time.Time
+
+	// M3U8 微缓存 (Micro-caching)
+	// 用于缓存处理后的 M3U8 内容，避免高并发下频繁解析
+	CachedM3U8     []byte
+	CachedM3U8Time time.Time
+	M3U8Mu         sync.RWMutex
+
+	// KeepAlive 相关
+	KeepAliveCancel context.CancelFunc // 用于停止后台拉流
+}
+
+// 随机 UA 列表
+var userAgents = []string{
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+	"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+	"Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0",
+}
+
+func getRandomUserAgent() string {
+	return userAgents[rand.Intn(len(userAgents))]
+}
+
+// bufferPool 用于复用 bytes.Buffer
+var bufferPool = sync.Pool{
+	New: func() interface{} {
+		return new(bytes.Buffer)
+	},
 }
 
 // Server 代理服务器
@@ -51,6 +87,7 @@ type Server struct {
 	HttpClient *http.Client
 	Flight     Group // SingleFlight
 	TempDir    string
+	JobQueue   chan string  // 预加载任务队列
 	mu         sync.RWMutex // 保护 Routes 和 RouteByID
 }
 
@@ -72,9 +109,26 @@ var defaultServer = &Server{
 
 func init() {
 	jar, _ := cookiejar.New(nil)
+
+	// 优化 Transport 配置
+	t := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second, // 连接超时
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConnsPerHost:   10, // 增加每个 Host 的连接池
+	}
+
 	defaultServer.HttpClient = &http.Client{
-		Jar:     jar,
-		Timeout: 30 * time.Second,
+		Transport: t,
+		Jar:       jar,
+		Timeout:   30 * time.Second, // 整体超时
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return http.ErrUseLastResponse
@@ -143,7 +197,7 @@ func SetTempDir(dir string) {
 }
 
 // AddProxy 添加代理路由
-func AddProxy(pathStr string, sourceURL string, bufferSeconds int) {
+func AddProxy(pathStr string, sourceURL string, bufferSeconds int, group string, name string, order int, keepAlive bool) {
 	sourceURL = strings.TrimSpace(sourceURL)
 	pathStr = strings.TrimSpace(pathStr)
 
@@ -157,9 +211,13 @@ func AddProxy(pathStr string, sourceURL string, bufferSeconds int) {
 	routeID := hex.EncodeToString(routeHash[:])
 
 	route := &Route{
+		Group:         group,
+		Name:          name,
 		Path:          pathStr,
 		SourceURL:     sourceURL,
 		BufferSeconds: bufferSeconds,
+		Order:         order,
+		KeepAlive:     keepAlive,
 		UseFFmpeg:     useFFmpeg,
 		IsLocalFile:   isLocal,
 		IsDevice:      isDevice,
@@ -178,8 +236,7 @@ func AddProxy(pathStr string, sourceURL string, bufferSeconds int) {
 		os.MkdirAll(tempDir, 0755)
 		route.FFmpegOutDir = tempDir
 
-		// 注意：不再立即启动 FFmpeg，改为按需启动 (Lazy Load)
-		// go startFFmpeg(route)
+		// FFmpeg 模式下，AddProxy 底部统一处理启动，这里不再启动
 	}
 
 	// 检查是否已存在同名路由，如果存在需要先清理旧的（未实现完全清理，仅覆盖）
@@ -189,10 +246,27 @@ func AddProxy(pathStr string, sourceURL string, bufferSeconds int) {
 		if old.FFmpegCmd != nil && old.FFmpegCmd.Process != nil {
 			old.FFmpegCmd.Process.Kill()
 		}
+		// 如果旧的有 KeepAlive 任务，停止它
+		if old.KeepAliveCancel != nil {
+			old.KeepAliveCancel()
+		}
 	}
 
 	defaultServer.Routes[pathStr] = route
 	defaultServer.RouteByID[routeID] = route
+
+	// 如果开启了持续拉流
+	if keepAlive {
+		if useFFmpeg {
+			// FFmpeg 模式：立即启动进程
+			go defaultServer.ensureFFmpegRunning(route)
+		} else if !isLocal && !isDevice {
+			// 原生 M3U8 模式：启动后台拉流循环
+			ctx, cancel := context.WithCancel(context.Background())
+			route.KeepAliveCancel = cancel
+			go defaultServer.startNativeKeepAlive(ctx, route)
+		}
+	}
 }
 
 // detectSource 探测源是否为 m3u8，是否为本地文件
@@ -324,6 +398,22 @@ func startFFmpeg(r *Route) {
 		log.Printf("Source %s detected as H264+AAC, enabling stream copy mode (no transcoding)", r.SourceURL)
 	}
 
+	// 网络流优化参数：重连与超时设置
+	if strings.HasPrefix(r.SourceURL, "http") || strings.HasPrefix(r.SourceURL, "rtmp") {
+		args = append(args,
+			"-reconnect", "1",
+			"-reconnect_at_eof", "1",
+			"-reconnect_streamed", "1",
+			"-reconnect_delay_max", "5",
+			"-rw_timeout", "10000000", // socket timeout (us), 10s
+		)
+	}
+	if strings.HasPrefix(r.SourceURL, "rtsp") {
+		// 优先使用 TCP，更稳定
+		args = append(args, "-rtsp_transport", "tcp")
+		args = append(args, "-stimeout", "10000000") // RTSP uses stimeout
+	}
+
 	// 禁用字幕流和数据流，防止不必要的处理消耗 CPU
 	args = append(args, "-sn", "-dn")
 
@@ -401,7 +491,7 @@ func startFFmpeg(r *Route) {
 	args = append(args,
 		"-f", "hls",
 		"-hls_time", "5",
-		"-hls_list_size", "4",
+		"-hls_list_size", "5",
 		"-hls_flags", "delete_segments",
 		"-hls_allow_cache", "0", // 明确告诉播放器不要缓存列表
 		outputPath,
@@ -562,6 +652,13 @@ func Start() error {
 		log.Printf("Warning: Failed to load routes from DB: %v", err)
 	}
 
+	// 初始化预加载线程池
+	defaultServer.JobQueue = make(chan string, 1000)
+	// 启动 20 个 Worker 线程
+	for i := 0; i < 20; i++ {
+		go defaultServer.worker()
+	}
+
 	go defaultServer.cleanCacheRoutine()
 
 	mux := http.NewServeMux()
@@ -643,6 +740,25 @@ func (s *Server) ensureFFmpegRunning(r *Route) {
 }
 
 func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route) {
+	// 0. 检查 M3U8 微缓存 (Micro-caching)
+	// 仅针对远程 HTTP M3U8 且非 FFmpeg 模式
+	if !route.UseFFmpeg && !route.IsLocalFile {
+		route.M3U8Mu.RLock()
+		if len(route.CachedM3U8) > 0 && time.Since(route.CachedM3U8Time) < 1*time.Second {
+			// 缓存命中
+			data := route.CachedM3U8
+			route.M3U8Mu.RUnlock()
+
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			w.Header().Set("X-M3U8-Cache", "HIT")
+			w.Write(data)
+			return
+		}
+		route.M3U8Mu.RUnlock()
+	}
+
 	var body io.ReadCloser
 	var baseURL *url.URL
 
@@ -681,18 +797,67 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 		baseURL, _ = url.Parse("http://localhost/")
 	} else {
 		// 远程 HTTP m3u8
-		resp, err := s.doGet(route.SourceURL)
-		if err != nil {
-			http.Error(w, "Failed to fetch source: "+err.Error(), http.StatusBadGateway)
-			return
-		}
-		if resp.StatusCode != http.StatusOK {
+		// 自动下钻逻辑：如果遇到 Master Playlist，自动请求其中的子 M3U8
+		// 这解决了 Token 过期问题，因为每次请求都会从 Master 获取最新的 Media Playlist URL
+		currentURL := route.SourceURL
+
+		// 最多递归 3 层
+		for i := 0; i < 3; i++ {
+			resp, err := s.doGet(currentURL)
+			if err != nil {
+				http.Error(w, "Failed to fetch source: "+err.Error(), http.StatusBadGateway)
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				http.Error(w, fmt.Sprintf("Source status: %d", resp.StatusCode), http.StatusBadGateway)
+				return
+			}
+
+			// 读取内容
+			data, err := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			http.Error(w, fmt.Sprintf("Source status: %d", resp.StatusCode), http.StatusBadGateway)
+			if err != nil {
+				http.Error(w, "Failed to read source body", http.StatusBadGateway)
+				return
+			}
+
+			// 检查是否为 Master Playlist
+			if bytes.Contains(data, []byte("#EXT-X-STREAM-INF")) {
+				// 解析出子 URL
+				var subURL string
+				scanner := bufio.NewScanner(bytes.NewReader(data))
+				foundInf := false
+				for scanner.Scan() {
+					line := strings.TrimSpace(scanner.Text())
+					if strings.HasPrefix(line, "#EXT-X-STREAM-INF") {
+						foundInf = true
+						continue
+					}
+					if foundInf && line != "" && !strings.HasPrefix(line, "#") {
+						subURL = line
+						break
+					}
+				}
+
+				if subURL != "" {
+					// 发现子播放列表，更新 URL 并继续循环 (下钻)
+					// 使用当前响应的最终 URL 作为 Base，解决重定向后的相对路径问题
+					currentURL = resolveURL(resp.Request.URL, subURL)
+					continue
+				}
+			}
+
+			// 是 Media Playlist (或者无法解析的 Master)，准备返回
+			body = io.NopCloser(bytes.NewReader(data))
+			baseURL = resp.Request.URL
+			break
+		}
+
+		if body == nil {
+			http.Error(w, "Failed to resolve playlist after max retries", http.StatusBadGateway)
 			return
 		}
-		body = resp.Body
-		baseURL = resp.Request.URL
 	}
 	defer body.Close()
 
@@ -703,8 +868,67 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 		lines = append(lines, scanner.Text())
 	}
 
+	// 2. 定义 URL 重写逻辑
+	var tsURLs []string // 用于预加载
+	rewriter := func(line string) string {
+		var newTSPath string
+		if route.UseFFmpeg {
+			tsName := filepath.Base(line)
+			dirName := filepath.Base(route.FFmpegOutDir)
+			newTSPath = fmt.Sprintf("/_local_ts/%s/%s", dirName, tsName)
+		} else if route.IsLocalFile {
+			if strings.HasPrefix(line, "http") {
+				tsURL := resolveURL(baseURL, line)
+				tsURLs = append(tsURLs, tsURL)
+				encodedURL := base64.URLEncoding.EncodeToString([]byte(tsURL))
+				newTSPath = fmt.Sprintf("/_ts/%s", encodedURL)
+			} else {
+				parts := strings.Split(line, "/")
+				for i, p := range parts {
+					parts[i] = url.PathEscape(p)
+				}
+				escapedLine := strings.Join(parts, "/")
+				newTSPath = fmt.Sprintf("/_local_file/%s/%s", route.ID, escapedLine)
+			}
+		} else {
+			tsURL := resolveURL(baseURL, line)
+			tsURLs = append(tsURLs, tsURL)
+			newTSPath = s.storeURLMapping(tsURL)
+		}
+		return newTSPath
+	}
+
+	// 3. 处理 M3U8 内容 (复用逻辑)
+	buf := s.processM3U8Lines(lines, 4, rewriter)
+	defer bufferPool.Put(buf)
+
+	// 触发预加载 (仅针对 HTTP 源)
+	if !route.UseFFmpeg && !route.IsLocalFile && route.BufferSeconds > 0 {
+		go s.preloadTS(tsURLs, route.BufferSeconds)
+	}
+
+	// 更新微缓存
+	if !route.UseFFmpeg && !route.IsLocalFile {
+		// 复制 buffer 内容，因为 buf 会被 Put 回 pool
+		cacheData := make([]byte, buf.Len())
+		copy(cacheData, buf.Bytes())
+
+		route.M3U8Mu.Lock()
+		route.CachedM3U8 = cacheData
+		route.CachedM3U8Time = time.Now()
+		route.M3U8Mu.Unlock()
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Write(buf.Bytes())
+}
+
+// processM3U8Lines 处理 M3U8 行：识别、截断、修补 Sequence、重写 URL
+// 返回的 bytes.Buffer 是从 pool 中获取的，调用者必须负责 Put 回 pool
+func (s *Server) processM3U8Lines(lines []string, maxSegments int, urlRewriter func(string) string) *bytes.Buffer {
 	// 2. 识别切片和头部
-	// 我们需要保留 Headers，并只保留最后 3 个切片
 	var urlIndices []int
 	headerEndIdx := -1
 
@@ -729,19 +953,11 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 		}
 	}
 
-	// 3. 如果切片数量 > 3，执行截断
-	// 注意：仅当检测到是直播流时才建议截断，但用户要求“每次请求”，且通常代理用于直播。
-	// 为防止误伤点播（VOD），我们可以检查是否有 #EXT-X-ENDLIST。
-	// 如果有 ENDLIST，说明是 VOD，通常不应截断（否则只能看到结尾）。
-	// 但如果用户确实想看 VOD 的结尾呢？
-	// 鉴于用户指令是“每次请求从最新的3个切片开始”，这通常是直播场景的术语。
-	// 这里我们不做 VOD 检查，严格执行用户指令。
-
-	if len(urlIndices) > 3 {
-		dropCount := len(urlIndices) - 3
+	// 3. 如果切片数量 > maxSegments，执行截断
+	if len(urlIndices) > maxSegments {
+		dropCount := len(urlIndices) - maxSegments
 		// 我们要丢弃前 dropCount 个切片
 		// 第 dropCount 个切片的 URL 索引是 urlIndices[dropCount-1]
-		// 保留的内容从该 URL 的下一行开始
 		lastDroppedURLIdx := urlIndices[dropCount-1]
 
 		var newLines []string
@@ -778,70 +994,27 @@ func (s *Server) handleM3U8(w http.ResponseWriter, r *http.Request, route *Route
 	}
 
 	// 4. 解析并重写 (使用处理过的 lines)
-	var rewrittenM3u8 bytes.Buffer
-	var tsURLs []string
+	// 使用 sync.Pool 复用 buffer
+	buf := bufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
 
 	for _, line := range lines {
 		trimmedLine := strings.TrimSpace(line)
 
 		if strings.HasPrefix(trimmedLine, "#") {
-			rewrittenM3u8.WriteString(line + "\n")
+			buf.WriteString(line + "\n")
 			continue
 		}
 		if trimmedLine == "" {
-			rewrittenM3u8.WriteString("\n")
+			buf.WriteString("\n")
 			continue
 		}
 
 		// URL 行
-		var newTSPath string
-
-		if route.UseFFmpeg {
-			// FFmpeg 生成的 m3u8 通常只有文件名，如 "index0.ts"
-			// 我们需要将其映射到 /_local_ts/{route_hash}/{ts_name}
-			// 这里我们简单地使用文件名
-			tsName := filepath.Base(trimmedLine)
-			// 为了安全，我们需要知道是哪个 route 的文件
-			// 使用 ffmpeg 输出目录的 hash (目录名本身就是 hash)
-			dirName := filepath.Base(route.FFmpegOutDir)
-			newTSPath = fmt.Sprintf("/_local_ts/%s/%s", dirName, tsName)
-		} else if route.IsLocalFile {
-			// 本地 m3u8
-			if strings.HasPrefix(trimmedLine, "http") {
-				tsURL := resolveURL(baseURL, trimmedLine)
-				tsURLs = append(tsURLs, tsURL)
-				encodedURL := base64.URLEncoding.EncodeToString([]byte(tsURL))
-				newTSPath = fmt.Sprintf("/_ts/%s", encodedURL)
-			} else {
-				// 相对路径 (或绝对路径)
-				// 简单的 split/escape/join
-				parts := strings.Split(trimmedLine, "/")
-				for i, p := range parts {
-					parts[i] = url.PathEscape(p)
-				}
-				escapedLine := strings.Join(parts, "/")
-
-				newTSPath = fmt.Sprintf("/_local_file/%s/%s", route.ID, escapedLine)
-			}
-		} else {
-			// 标准 HTTP 代理逻辑
-			tsURL := resolveURL(baseURL, trimmedLine)
-			tsURLs = append(tsURLs, tsURL)
-			newTSPath = s.storeURLMapping(tsURL)
-		}
-
-		rewrittenM3u8.WriteString(newTSPath + "\n")
+		newTSPath := urlRewriter(trimmedLine)
+		buf.WriteString(newTSPath + "\n")
 	}
-
-	// 触发预加载 (仅针对 HTTP 源)
-	if !route.UseFFmpeg && !route.IsLocalFile && route.BufferSeconds > 0 {
-		go s.preloadTS(tsURLs, route.BufferSeconds)
-	}
-
-	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Write(rewrittenM3u8.Bytes())
+	return buf
 }
 
 // storeURLMapping 存储 URL 映射并返回代理路径
@@ -1006,32 +1179,26 @@ func (s *Server) handleTS(w http.ResponseWriter, r *http.Request) {
 		}
 		baseURL, _ := url.Parse(baseURLStr)
 
+		var lines []string
 		scanner := bufio.NewScanner(bytes.NewReader(data))
-		var rewrittenM3u8 bytes.Buffer
-
 		for scanner.Scan() {
-			line := scanner.Text()
-			trimmedLine := strings.TrimSpace(line)
-
-			if strings.HasPrefix(trimmedLine, "#") || trimmedLine == "" {
-				rewrittenM3u8.WriteString(line + "\n")
-				continue
-			}
-
-			// 处理 URL 行
-			// 解析绝对路径
-			absoluteURL := resolveURL(baseURL, trimmedLine)
-
-			// 使用 Hash 映射模式
-			newPath := s.storeURLMapping(absoluteURL)
-
-			rewrittenM3u8.WriteString(newPath + "\n")
+			lines = append(lines, scanner.Text())
 		}
+
+		// 定义重写逻辑
+		rewriter := func(line string) string {
+			absoluteURL := resolveURL(baseURL, line)
+			return s.storeURLMapping(absoluteURL)
+		}
+
+		// 处理 M3U8 内容 (同样应用截断逻辑，防止大列表导致高 CPU)
+		buf := s.processM3U8Lines(lines, 4, rewriter)
+		defer bufferPool.Put(buf)
 
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Write(rewrittenM3u8.Bytes())
+		w.Write(buf.Bytes())
 		return
 	}
 
@@ -1055,8 +1222,40 @@ func (s *Server) doGet(urlStr string) (*http.Response, error) {
 		return nil, err
 	}
 	// 模拟常见浏览器 UA，防止被拦截
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	return s.HttpClient.Do(req)
+	req.Header.Set("User-Agent", getRandomUserAgent())
+
+	var resp *http.Response
+	var lastErr error
+
+	// 重试 3 次
+	for i := 0; i < 3; i++ {
+		// 复用 req 是安全的，因为 Body 为 nil
+		resp, lastErr = s.HttpClient.Do(req)
+		if lastErr == nil {
+			// 成功或者是业务错误（404等），通常不视为网络层面的临时失败，但为了稳健，
+			// 我们可以只对 2xx 放行，其他状态码根据情况重试。
+			// 这里简单处理：200 OK 和 206 Partial Content 视为成功。
+			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+				return resp, nil
+			}
+
+			// 如果是 404/403，重试通常没用，直接返回
+			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusForbidden {
+				return resp, nil
+			}
+
+			// 其他状态码 (500, 502, 503, 429...) 关闭 body 并重试
+			resp.Body.Close()
+			lastErr = fmt.Errorf("http status %d", resp.StatusCode)
+		}
+
+		// 指数退避: 500ms, 1000ms
+		if i < 2 {
+			time.Sleep(time.Duration(500*(i+1)) * time.Millisecond)
+		}
+	}
+
+	return resp, lastErr
 }
 
 func (s *Server) getSegment(urlStr string) ([]byte, string, bool, error) {
@@ -1113,6 +1312,21 @@ func (s *Server) downloadAndCache(urlStr string, cacheKey string) ([]byte, strin
 	return data, finalURL, nil
 }
 
+func (s *Server) worker() {
+	for urlStr := range s.JobQueue {
+		cacheKey := getCacheKey(urlStr)
+		// 1. 检查是否已缓存且数据存在
+		if val, ok := s.Cache.Load(cacheKey); ok {
+			item := val.(*CacheItem)
+			if item.Data != nil {
+				continue
+			}
+		}
+		// 2. 执行下载 (利用 SingleFlight 合并请求)
+		_, _, _, _ = s.getSegment(urlStr)
+	}
+}
+
 func (s *Server) preloadTS(urls []string, bufferSeconds int) {
 	maxSegments := bufferSeconds / 5
 	if maxSegments < 1 {
@@ -1123,24 +1337,15 @@ func (s *Server) preloadTS(urls []string, bufferSeconds int) {
 		startIdx = 0
 	}
 	targetURLs := urls[startIdx:]
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 5)
+
 	for _, u := range targetURLs {
-		cacheKey := getCacheKey(u)
-		if val, ok := s.Cache.Load(cacheKey); ok {
-			if val.(*CacheItem).Data != nil {
-				continue
-			}
+		select {
+		case s.JobQueue <- u:
+			// 成功加入队列
+		default:
+			// 队列已满，丢弃任务，防止阻塞主流程
 		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(urlStr string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			_, _, _, _ = s.getSegment(urlStr)
-		}(u)
 	}
-	wg.Wait()
 }
 
 func (s *Server) cleanCacheRoutine() {
@@ -1178,6 +1383,24 @@ func (s *Server) checkIdleFFmpeg() {
 
 	for _, r := range routes {
 		if !r.UseFFmpeg {
+			continue
+		}
+
+		// 如果开启了持续拉流，则跳过空闲检查，并确保其运行
+		if r.KeepAlive {
+			// 只有当没有运行时才去调用 ensureFFmpegRunning，避免频繁更新 LastActiveTime
+			// 虽然 ensureFFmpegRunning 会再次检查，但我们在外层简单检查一下可以减少锁竞争
+			isRunning := false
+			r.mu.Lock()
+			if r.FFmpegCmd != nil && r.FFmpegCmd.Process != nil && (r.FFmpegCmd.ProcessState == nil || !r.FFmpegCmd.ProcessState.Exited()) {
+				isRunning = true
+			}
+			r.mu.Unlock()
+
+			if !isRunning {
+				log.Printf("KeepAlive route %s is down, restarting...", r.Path)
+				go s.ensureFFmpegRunning(r)
+			}
 			continue
 		}
 
@@ -1250,6 +1473,109 @@ func resolveURL(base *url.URL, ref string) string {
 	}
 
 	return resolved.String()
+}
+
+// startNativeKeepAlive 后台持续拉流 (针对原生 m3u8 代理模式)
+func (s *Server) startNativeKeepAlive(ctx context.Context, route *Route) {
+	log.Printf("Starting native keep-alive loop for %s -> %s", route.Path, route.SourceURL)
+	defer log.Printf("Stopped native keep-alive loop for %s", route.Path)
+
+	// 初始休眠时间
+	sleepDuration := 2 * time.Second
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+
+		startTime := time.Now()
+
+		// 1. 获取 m3u8
+		// 使用 s.doGet 而不是 s.handleM3U8，因为我们只需要解析切片
+		resp, err := s.doGet(route.SourceURL)
+		if err != nil {
+			log.Printf("KeepAlive: failed to fetch %s: %v", route.SourceURL, err)
+			time.Sleep(5 * time.Second) // 出错后多歇一会
+			continue
+		}
+
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			log.Printf("KeepAlive: failed to read body %s: %v", route.SourceURL, err)
+			time.Sleep(5 * time.Second)
+			continue
+		}
+
+		// 2. 解析 m3u8 提取 TS
+		var lines []string
+		scanner := bufio.NewScanner(bytes.NewReader(body))
+		var targetDuration float64 = 5.0 // 默认 5s
+
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			lines = append(lines, line)
+			if strings.HasPrefix(line, "#EXT-X-TARGETDURATION:") {
+				fmt.Sscanf(line, "#EXT-X-TARGETDURATION:%f", &targetDuration)
+			}
+		}
+
+		// 解析切片 URL
+		// 复用 processM3U8Lines 的部分逻辑太重了，这里直接解析
+		var tsURLs []string
+		baseURL := resp.Request.URL // 最终 URL (可能经过重定向)
+
+		for i, line := range lines {
+			if strings.HasPrefix(line, "#") {
+				continue
+			}
+			// 简单的上下文检查，确保是切片 URL
+			// 通常前面会有 #EXTINF
+			if i > 0 && strings.HasPrefix(lines[i-1], "#EXTINF") {
+				tsURL := resolveURL(baseURL, line)
+				tsURLs = append(tsURLs, tsURL)
+			}
+		}
+
+		// 3. 触发预加载
+		if len(tsURLs) > 0 {
+			// 如果设置了 BufferSeconds，使用它；否则默认预加载最近的几个
+			buffer := route.BufferSeconds
+			if buffer <= 0 {
+				buffer = int(targetDuration) * 3 // 默认缓冲 3 个切片的时间
+			}
+			s.preloadTS(tsURLs, buffer)
+
+			// 同时也更新微缓存，供 handleM3U8 直接使用
+			// 注意：这里需要像 handleM3U8 那样重写 URL 才能存入 CachedM3U8
+			// 但 handleM3U8 的逻辑是“请求时重写”，包含 session/auth 验证等
+			// KeepAlive 主要目的是把 TS 缓存在本地，所以 update CachedM3U8 是次要的，
+			// 且如果在 KeepAlive 里生成 CachedM3U8，可能缺少 request 上下文 (如 query params)。
+			// 不过对于纯代理模式，CachedM3U8 只是 raw bytes 的 rewrite。
+			// 鉴于 handleM3U8 会检查 CachedM3U8，我们可以尝试生成它。
+
+			// 为了简单可靠，我们只负责“拉热” TS Cache。
+			// handleM3U8 进来时，会命中 TS Cache。
+		}
+
+		// 4. 计算休眠时间
+		// 理想情况下是 TargetDuration / 2 或者是 TargetDuration
+		// 减去处理时间
+		elapsed := time.Since(startTime)
+		sleepDuration = time.Duration(targetDuration*float64(time.Second)) / 2
+		if sleepDuration < 2*time.Second {
+			sleepDuration = 2 * time.Second
+		}
+
+		if elapsed < sleepDuration {
+			time.Sleep(sleepDuration - elapsed)
+		}
+	}
 }
 
 func getCacheKey(urlStr string) string {
